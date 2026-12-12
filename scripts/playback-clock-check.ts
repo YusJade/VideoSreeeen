@@ -5,7 +5,10 @@ import { chromium, devices } from 'playwright';
 import { createApp } from '../server/index';
 import { closeInvitation, selectSource } from './room-ui';
 
-// Real media and WSS, with delayed pong replies only in this test viewer.
+import { playbackFixture, fixtureUrl, serveClockVideo } from './playback-fixture';
+const soak = process.argv.includes('--soak') || process.env.VS_CLOCK_SOAK === '1';
+const data = await playbackFixture(soak ? 330 : 65);
+// Real media and WebSockets, with delayed pong replies only in this test viewer.
 // The room's RTT challenge messages and displayed member RTT are not rewritten.
 const app = process.env.VS_PUBLIC_URL ? undefined : createApp();
 if (app) {
@@ -16,7 +19,7 @@ const origin =
   process.env.VS_PUBLIC_URL || `http://127.0.0.1:${(app!.server.address() as any).port}`;
 const expectOld = process.env.VS_EXPECT_CLOCK_JUMPS === '1';
 const browser = await chromium.launch({
-  executablePath: 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  channel: process.platform === 'win32' ? 'msedge' : 'chrome',
   headless: true,
   args: [
     '--mute-audio',
@@ -33,40 +36,61 @@ const proof: Record<string, any> = {
   realAndroidDevice: false,
   expectOld,
 };
-const movie = 'https://media.w3.org/2010/05/sintel/trailer.mp4';
+const movie = fixtureUrl;
 proof.media = movie;
 try {
   const a = await browser.newContext(),
     b = await browser.newContext(devices['Pixel 7']);
+  for (const context of [a, b]) await serveClockVideo(context, data);
   if (app)
     for (const context of [a, b])
       await context.route(origin + '/config', async (route) => {
         const response = await route.fetch();
         await route.fulfill({ response, json: { ...(await response.json()), mediaRelay: false } });
       });
+  let holdSeek = false;
+  const seekCommands: number[] = [];
+  let releaseSeek: (() => void) | undefined;
   let jitter = false,
-    pong = 0;
-  await b.routeWebSocket('**/ws?*', (socket) => {
-    const upstream = socket.connectToServer();
-    upstream.onMessage((message) => {
-      let hold = false;
-      if (typeof message === 'string')
-        try {
-          const m = JSON.parse(message);
-          hold = jitter && m.type === 'pong' && ++pong % 2 === 1;
-        } catch {}
-      if (hold) {
-        const timer = setTimeout(() => {
-          timers.delete(timer);
+    pong = 0,
+    delivered = 0;
+  await b.routeWebSocket(
+    (url) => url.pathname === '/ws',
+    (socket) => {
+      const upstream = socket.connectToServer();
+      upstream.onMessage((message) => {
+        let hold = false;
+        if (typeof message === 'string')
           try {
-            socket.send(message);
+            const m = JSON.parse(message);
+            hold = jitter && m.type === 'pong' && ++pong % 2 === 1;
           } catch {}
-        }, 4000);
-        timers.add(timer);
-      } else socket.send(message);
-    });
-    socket.onMessage((message) => upstream.send(message));
-  });
+        if (hold) {
+          const timer = setTimeout(() => {
+            timers.delete(timer);
+            try {
+              socket.send(message);
+              delivered++;
+            } catch {}
+          }, 4000);
+          timers.add(timer);
+        } else socket.send(message);
+      });
+      socket.onMessage((message) => {
+        if (typeof message === 'string') {
+          const cmd = JSON.parse(message);
+          if (cmd.type === 'control' && cmd.action === 'seek') {
+            seekCommands.push(cmd.position);
+            if (holdSeek && !releaseSeek) {
+              releaseSeek = () => upstream.send(message);
+              return;
+            }
+          }
+        }
+        upstream.send(message);
+      });
+    },
+  );
   const owner = await a.newPage(),
     viewer = await b.newPage();
   await viewer.addInitScript({
@@ -120,8 +144,29 @@ try {
     (window as any).__clockObserve = true;
   });
   jitter = true;
-  for (let i = 0; i < 5; i++) {
+  const samples = [];
+  for (let i = 0; i < (soak ? 60 : 5); i++) {
     await owner.waitForTimeout(5000);
+    const pair = await Promise.all(
+      [owner, viewer].map((p) =>
+        p.locator('#video').evaluate((v: HTMLVideoElement) => ({
+          position: v.currentTime,
+          frames: v.getVideoPlaybackQuality().totalVideoFrames,
+          paused: v.paused,
+        })),
+      ),
+    );
+    if (!expectOld) {
+      const previous = samples.at(-1);
+      pair.forEach((player, index) => {
+        assert.ok(!player.paused);
+        if (previous) {
+          assert.ok(player.position > previous[index]!.position + 3);
+          assert.ok(player.frames > previous[index]!.frames);
+        }
+      });
+    }
+    samples.push(pair);
     // A same-revision state update must not take the latest high RTT as an
     // excuse to move the playback epoch either.
     await owner.locator('#chat-input').fill('校时观察 ' + (i + 1));
@@ -131,6 +176,11 @@ try {
   await viewer.evaluate(() => {
     (window as any).__clockObserve = false;
   });
+  proof.sampleCount = samples.length;
+  proof.delayedReplies = delivered;
+  assert.ok(delivered >= 2, 'No heartbeat delay injected');
+  proof.maxDrift = Math.max(...samples.map(([a, b]) => Math.abs(a!.position - b!.position)));
+  if (!expectOld) assert.ok(proof.maxDrift < 1, JSON.stringify(proof));
   proof.seeks = await viewer.evaluate(() => (window as any).__clockSeeks);
   proof.targetJumps = await viewer.evaluate(() => (window as any).__targetJumps);
   proof.players = [];
@@ -187,6 +237,37 @@ try {
         { timeout: 15000 },
       );
     proof.explicitSeekImmediate = true;
+    const seek = async (position: number) =>
+      viewer.locator('#seek').evaluate((input: HTMLInputElement, target) => {
+        if (input.disabled) throw new Error('Seek blocked while waiting for confirmation');
+        input.value = String(target);
+        input.dispatchEvent(new Event('change'));
+      }, position);
+    holdSeek = true;
+    await seek(15);
+    for (let i = 0; !releaseSeek && i < 50; i++) await viewer.waitForTimeout(20);
+    assert.ok(releaseSeek);
+    await owner.locator('#chat-input').fill('等待跳转确认');
+    await owner.locator('#send-button').click();
+    await viewer.waitForFunction(() =>
+      document.querySelector('#chat-messages')!.textContent!.includes('等待跳转确认'),
+    );
+    await seek(20);
+    await seek(30);
+    assert.deepEqual(seekCommands, [15]);
+    holdSeek = false;
+    releaseSeek();
+    for (const page of [owner, viewer])
+      await page.waitForFunction(
+        () => {
+          const video = document.querySelector<HTMLVideoElement>('#video')!;
+          return !video.seeking && video.currentTime >= 30 && video.currentTime < 33;
+        },
+        undefined,
+        { timeout: 6000 },
+      );
+    assert.deepEqual(seekCommands, [15, 30]);
+    proof.queuedSeeks = seekCommands;
   }
   proof.errors = errors;
   assert.deepEqual(errors, []);
@@ -199,7 +280,7 @@ try {
   await app?.close();
   await mkdir('.local', { recursive: true });
   await writeFile(
-    '.local/playback-clock-' + (expectOld ? 'before' : 'after') + '.json',
+    '.local/playback-clock-' + (soak ? 'soak' : expectOld ? 'before' : 'after') + '.json',
     JSON.stringify(proof, null, 2),
   );
 }

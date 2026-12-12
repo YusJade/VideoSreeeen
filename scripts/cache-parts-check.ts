@@ -94,7 +94,7 @@ const url = process.env.VS_PUBLIC_URL
   ? 'https://cache-fixture.videosreeeen.test/flower.mp4'
   : `http://127.0.0.1:${(source.address() as any).port}/flower.mp4`;
 const browser = await chromium.launch({
-  executablePath: 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  channel: process.platform === 'win32' ? 'msedge' : 'chrome',
   headless: true,
   ...(process.env.VS_TEST_PROXY
     ? { proxy: { server: process.env.VS_TEST_PROXY, bypass: '127.0.0.1,localhost' } }

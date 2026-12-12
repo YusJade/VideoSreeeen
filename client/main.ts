@@ -11,6 +11,7 @@ import { Latencies } from './latency';
 import { PlaybackHealth } from './playback-health';
 import { PlaybackClock } from './playback-clock';
 import { canSeekPlayback } from './playback-buffer';
+import { PlaybackMetrics } from './playback-metrics';
 import { PlaybackOperations } from './playback-operations';
 import { nextStartReady, PlayerStartup } from './playback-startup';
 import { describePlaybackError, sourceDiagnostics, waitForPlayable } from './playback-source';
@@ -424,6 +425,7 @@ let hls: Hls | null = null,
   legacyOperations = true,
   playerGeneration = 0;
 const operations = new PlaybackOperations();
+const metrics = new PlaybackMetrics();
 let hlsIssue: { type: HlsError['type']; detail: HlsError['details']; status?: number } | null =
   null;
 let cacheEntry = '';
@@ -457,7 +459,8 @@ const seekControls = new SeekControls(
     enabled:
       !!room?.media &&
       connected &&
-      !operations.pending &&
+      operations.acceptsControl &&
+      (!legacyOperations || !operations.pending) &&
       !sourceFailed &&
       !localRetry &&
       !hasPendingPreview() &&
@@ -1106,7 +1109,7 @@ function reportFrameReady() {
     return;
   const ready = siteOpen
     ? !!siteSample?.available && (siteSample.readyState ?? 0) >= 2
-    : !!playerStartup?.ready;
+    : !sourceFailed && !!playerStartup?.ready;
   const key = `${memberId}:${room.media.id}:${room.epoch}:${ready}`;
   if (
     key !== frameReadySent &&
@@ -1528,7 +1531,7 @@ function render() {
     const fileProvider = media?.peerFile && media.sharedBy === member.id;
     detail.textContent = !member.online
       ? '已断线 · 等待重连'
-      : room!.finished
+      : room!.finished || member.ended
         ? '已看完'
         : room!.mode === 'cache'
           ? {
@@ -1545,7 +1548,11 @@ function render() {
               ready: matching ? '影片已核对' : fileProvider ? '影片已就绪' : '缓存完成',
               error: member.cache.error ?? '缓存失败',
             }[member.cache.state]
-          : '在线';
+          : media?.source && !media.broadcast && member.playbackReady !== undefined
+            ? member.playbackReady
+              ? '画面已就绪'
+              : '画面未就绪'
+            : '在线';
     info.append(name, detail);
     const latency = document.createElement('span');
     latency.className = `latency ${member.rtt !== null && member.rtt > 180 ? 'slow' : ''}`;
@@ -1771,13 +1778,13 @@ function renderNetworkStatus() {
             : '正在连接影片提供者';
       if (cache.waitingForPeer)
         $('cache-button').textContent = fileRelay.enabled ? '继续本机缓存' : '重试直连';
-    } else if (!cache.waitingForPeer) {
+    } else if (!cache.waitingForPeer && !cacheEntry) {
       $('cache-title').textContent =
         `已缓存 ${(bytes / 1024 ** 2).toFixed(2)} / ${(room.media.peerFile.size / 1024 ** 2).toFixed(2)} MiB`;
     }
   }
   const local =
-    !!room.media?.source &&
+    !!(room.media?.source || room.media?.peerFile) &&
     !room.media.broadcast &&
     !siteOpen &&
     !sourceFailed &&
@@ -1792,7 +1799,13 @@ function renderNetworkStatus() {
         : room.mode === 'cache' && !room.cacheReady
           ? room.media?.peerFile?.localOnly
             ? '等待核对影片'
-            : '等待完整缓存'
+            : cachePlaybackFailed
+              ? '本机播放未就绪'
+              : cacheEntry && !playerStartup?.ready
+                ? '正在准备本机播放'
+                : (room.cacheParts ?? 1) > 1
+                  ? '等待首批缓存'
+                  : '等待完整缓存'
           : sourceFailed
             ? '视频未就绪'
             : room.media?.broadcast
@@ -1875,6 +1888,7 @@ async function clearPlayback(keepSite = false, keepPreview = false) {
   cachePlaybackFailed = false;
   playerStartup?.abort();
   playerStartup = null;
+  metrics.reset();
   cacheEntry = '';
 
   previewSource = undefined;
@@ -2057,6 +2071,8 @@ async function setPlayer(
   hlsIssue = null;
   const generation = ++playerGeneration;
   const cached = loadedKind === 'cache';
+  metrics.resume();
+  reportFrameReady();
 
   lastRevision = -1;
   const current = () =>
@@ -2079,6 +2095,7 @@ async function setPlayer(
       if (lastCacheProgress) cacheProgress(lastCacheProgress, true);
     } else {
       sourceFailed = true;
+      reportFrameReady();
       video.hidden = true;
     }
     render();
@@ -2384,7 +2401,16 @@ async function resizeSite() {
     hidden: bounds.width < 96 || bounds.height < 64,
   }).catch(error);
 }
-const peers = new RoomPeers(send);
+const peers: RoomPeers = new RoomPeers(send, (file, offset) => {
+  if (
+    connected &&
+    room?.media?.peerFile &&
+    cacheContext?.jobId === cache.jobId &&
+    room.media.id === cacheContext.mediaId &&
+    room.epoch === cacheContext.epoch
+  )
+    cache.onPeerBlock(file, offset);
+});
 const fileRelay = new FileRelayClient(peers);
 const broadcast = new BroadcastPeers(
   send,
@@ -2946,6 +2972,7 @@ function cacheProgress(event: NativeCache, force = false) {
     cacheContext.epoch !== room.epoch
   )
     return;
+  if (!cache.servingOriginal) metrics.progress(event.jobId, event.bytes);
   lastCacheProgress = {
     ...event,
     entry: event.entry ?? lastCacheProgress?.entry,
@@ -3082,6 +3109,18 @@ $('copy-video-diagnostics').onclick = () => {
                     : 'proxy'
                   : 'none',
           ...sourceDiagnostics(video, audio),
+          ...metrics.playback(),
+          positionDeltaSeconds:
+            connected &&
+            room?.media &&
+            loadedMedia === room.media.id &&
+            !room.media.broadcast &&
+            !siteOpen &&
+            playerStartup?.ready &&
+            !video.seeking
+              ? Math.round((video.currentTime - currentPosition()) * 1000) / 1000
+              : null,
+          controlPending: operations.pending,
           sound: {
             level: Math.min(movieSound.level, movieSound.maximum),
             muted: movieSound.muted,
@@ -3103,6 +3142,13 @@ $('copy-video-diagnostics').onclick = () => {
                   completedParts: lastCacheProgress?.parts?.length ?? 0,
                   window: lastCacheProgress?.window,
                   retryPending: cache.retryPending,
+                  waitingForPeer: cache.waitingForPeer,
+                  peerBytes: lastCacheProgress?.peerBytes,
+                  sourceBytes: lastCacheProgress?.sourceBytes,
+                  relayBytes: room.media?.peerFile ? fileRelay.receivedBytes : undefined,
+                  ...(!cache.servingOriginal && lastCacheProgress?.state === 'downloading'
+                    ? metrics.transfer(cache.jobId)
+                    : {}),
                 }
               : undefined,
           hls: hlsIssue,
@@ -3722,6 +3768,18 @@ const ended = () => {
   // Keep the final batch seekable until the room confirms cleanup.
 };
 video.onended = ended;
+video.addEventListener('waiting', () => {
+  if (
+    playerStartup?.ready &&
+    !video.seeking &&
+    !video.paused &&
+    !room?.playback.paused &&
+    !document.hidden
+  )
+    metrics.waiting();
+});
+for (const event of ['playing', 'pause', 'seeking', 'ended', 'emptied'])
+  video.addEventListener(event, () => metrics.resume());
 video.addEventListener('timeupdate', () => {
   if (
     loadedKind === 'cache' &&
@@ -3777,6 +3835,7 @@ function playbackError(event: Event) {
   if (playerStartup && !playerStartup.ready) return;
   if (room?.mode === 'stream') {
     sourceFailed = true;
+    reportFrameReady();
     video.pause();
     audio.pause();
     video.hidden = true;

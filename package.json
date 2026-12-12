@@ -70,6 +70,7 @@
     "test:bilibili-quality": "tsx scripts/bilibili-quality-check.ts",
     "test:playback-retry": "tsx scripts/playback-retry-check.ts",
     "test:playback-clock": "tsx scripts/playback-clock-check.ts",
+    "test:playback-soak": "tsx scripts/playback-clock-check.ts --soak",
     "test:playback-buffering": "tsx scripts/playback-buffering-check.ts",
     "build:extension": "node scripts/build-extension.mjs",
     "test:extension": "node scripts/bilibili-account-fixture.mjs"

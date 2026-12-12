@@ -1,6 +1,14 @@
 /** Transient transfer failures only; range/content validation stays fatal. */
 export class CacheTransferError extends Error {}
-export class PeerFileTransferError extends CacheTransferError {}
+export class PeerFileTransferError extends CacheTransferError {
+  constructor(
+    message: string,
+    readonly file: number,
+    readonly offset: number,
+  ) {
+    super(message);
+  }
+}
 
 export function cacheWait(ms: number, signal: AbortSignal) {
   signal.throwIfAborted();
@@ -26,12 +34,21 @@ export class CacheRecovery {
   get waitingForPeer() {
     return [...this.retries.values()].some((cause) => cause instanceof PeerFileTransferError);
   }
-  resume() {
-    const pending = [...this.retries.keys()];
-    if (!pending.length) return false;
-    this.retries.clear();
-    for (const run of pending) run();
-    return true;
+  resumePeer(file: number, offset: number) {
+    return this.resume(
+      (cause) =>
+        cause instanceof PeerFileTransferError && cause.file === file && cause.offset === offset,
+    );
+  }
+  resume(matches: (cause: unknown) => boolean = () => true) {
+    let resumed = false;
+    for (const [run, cause] of this.retries) {
+      if (!matches(cause)) continue;
+      this.retries.delete(run);
+      run();
+      resumed = true;
+    }
+    return resumed;
   }
   async run<T>(
     task: () => Promise<T>,

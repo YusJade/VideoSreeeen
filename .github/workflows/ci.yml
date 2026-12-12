@@ -37,6 +37,10 @@ jobs:
           fi
           npm run test:local-film
           npm run test:hls-recovery
+          npm run test:playback-clock
+          npm run test:playback-buffering
+          VS_TEST_PEER_CHANNEL_CLOSE=1 VS_PEER_AUTO_RESUME=1 npm run test:peer-movie
+          npm run test:cache-window
       - run: npm run check:worker
       - run: npm run worker:check
       - run: npm run test:worker

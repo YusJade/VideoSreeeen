@@ -1,21 +1,13 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { chromium, devices } from 'playwright';
 import { createApp } from '../server/index';
 import { closeInvitation, selectSource } from './room-ui';
 
-await mkdir('.local', { recursive: true });
-let data: Buffer;
-try {
-  data = await readFile('.local/sintel-trailer.mp4');
-} catch {
-  const response = await fetch('https://media.w3.org/2010/05/sintel/trailer.mp4');
-  assert.ok(response.ok);
-  data = Buffer.from(await response.arrayBuffer());
-  await writeFile('.local/sintel-trailer.mp4', data);
-}
+import { playbackFixture } from './playback-fixture';
+const data = await playbackFixture(40);
 const timers = new Set<ReturnType<typeof setTimeout>>();
 let stalls = 0;
 const source = createServer((req, res) => {
@@ -69,7 +61,7 @@ const source = createServer((req, res) => {
 });
 source.listen(0, '127.0.0.1');
 await once(source, 'listening');
-const movie = `http://127.0.0.1:${(source.address() as any).port}/sintel.mp4`;
+const movie = `http://127.0.0.1:${(source.address() as any).port}/slow.mp4`;
 const app = process.env.VS_PUBLIC_URL ? undefined : createApp();
 if (app) {
   app.server.listen(0, '127.0.0.1');
@@ -78,7 +70,7 @@ if (app) {
 const origin =
   process.env.VS_PUBLIC_URL || `http://127.0.0.1:${(app!.server.address() as any).port}`;
 const browser = await chromium.launch({
-  executablePath: 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  channel: process.platform === 'win32' ? 'msedge' : 'chrome',
   headless: true,
   ...(process.env.VS_TEST_PROXY
     ? { proxy: { server: process.env.VS_TEST_PROXY, bypass: 'localhost,127.0.0.1' } }
@@ -103,6 +95,9 @@ try {
     errors: string[] = [];
   for (let i = 0; i < pages.length; i++) {
     const page = pages[i];
+    await page.addInitScript(
+      "Object.defineProperty(navigator, 'clipboard', {value: {writeText: async () => {}}, configurable:true})",
+    );
     page.on('pageerror', (e) => errors.push(e.message));
     page.on('websocket', (s) =>
       s.on('framesent', (e) => {
@@ -149,6 +144,18 @@ try {
   );
   await slow.locator('#sync-status').filter({ hasText: '本机缓冲中' }).waitFor({ timeout: 3000 });
   proof.statusDuringStall = await slow.locator('#sync-status').textContent();
+  await slow.evaluate(() =>
+    document.querySelector<HTMLButtonElement>('#copy-video-diagnostics')!.click(),
+  );
+  await slow.waitForFunction(
+    () => !!document.querySelector<HTMLTextAreaElement>('#video-diagnostics-output')!.value,
+  );
+  const diagnostics = await slow.locator('#video-diagnostics-output').inputValue();
+  const player = JSON.parse(diagnostics).player;
+  assert.ok(player.waitsLastMinute >= 1);
+  assert.ok(typeof player.positionDeltaSeconds === 'number');
+  assert.ok(!diagnostics.includes(movie) && !diagnostics.includes(invite));
+  proof.reportedWaits = player.waitsLastMinute;
   await slow.waitForFunction(
     () => {
       const v = document.querySelector<HTMLVideoElement>('#video')!;

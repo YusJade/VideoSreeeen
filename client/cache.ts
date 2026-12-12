@@ -81,6 +81,9 @@ export class DeviceCache {
   get waitingForPeer() {
     return this.recovery.waitingForPeer;
   }
+  onPeerBlock(file: number, offset: number) {
+    if (this.controller && !this.controller.signal.aborted) this.recovery.resumePeer(file, offset);
+  }
   resume() {
     return this.recovery.resume();
   }
@@ -400,6 +403,8 @@ export class DeviceCache {
                   : this.peers.hasOpenChannel()
                     ? '已连接到成员，但还没有收到所需的分块。请让提供者保持页面和原片可用。'
                     : '还未建立直连。如果重试后仍无法连接，当前网络可能不支持成员直连。',
+                file,
+                block.offset,
               );
             return data;
           });

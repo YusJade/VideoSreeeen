@@ -11,6 +11,9 @@ export class PlaybackOperations {
       expired();
     }, 15000);
   }
+  get acceptsControl() {
+    return !this.active || this.active.control;
+  }
   get pending() {
     return !!this.active;
   }

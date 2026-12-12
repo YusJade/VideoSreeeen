@@ -28,6 +28,8 @@ try {
   data = Buffer.from(await response.arrayBuffer());
   await writeFile('.local/flower.mp4', data);
 }
+// With two parts the second is already final. Only three parts can prove
+// eviction before the last download finishes.
 const parts = process.env.VS_CACHE_PARTS === '2' ? 2 : 3;
 const sequential = !!process.env.VS_CACHE_NO_RANGE_HEADERS;
 const bootstrap = await mp4Bootstrap(data.length, async (offset) =>
@@ -221,6 +223,19 @@ try {
   diagnostic = async () => ({
     title: await owner.locator('#cache-title').textContent(),
     description: await owner.locator('#cache-description').textContent(),
+    players: await Promise.all(
+      [owner, viewer].map((page) =>
+        page.locator('#video').evaluate((v: HTMLVideoElement) => ({
+          width: v.videoWidth,
+          frames: v.getVideoPlaybackQuality().totalVideoFrames,
+          ready: v.readyState,
+          paused: v.paused,
+          position: v.currentTime,
+          muted: v.muted,
+          error: v.error?.code,
+        })),
+      ),
+    ),
     room: latest
       ? {
           cacheReady: latest.cacheReady,
@@ -379,15 +394,19 @@ try {
       await owner.waitForTimeout(100);
     assert.ok(
       latest.members.every(
-        (m: any) => m.cache.released > 0 && m.cache.parts.length === 2 && m.cache.progress < 1,
+        (m: any) =>
+          m.cache.released > 0 &&
+          m.cache.parts.length === 2 &&
+          (parts === 3 ? m.cache.progress < 1 : m.cache.progress === 1),
       ),
     );
-    proof.evictedBeforeFinalDownload = latest.members.map((m: any) => ({
-      bytes: m.cache.bytes,
-      retainedBytes: m.cache.retainedBytes,
-      window: m.cache.window,
-      released: m.cache.released,
-    }));
+    proof[parts === 3 ? 'evictedBeforeFinalDownload' : 'evictedAfterSecondHalf'] =
+      latest.members.map((m: any) => ({
+        bytes: m.cache.bytes,
+        retainedBytes: m.cache.retainedBytes,
+        window: m.cache.window,
+        released: m.cache.released,
+      }));
     assert.ok(latest.members.every((m: any) => m.cache.state !== 'error'));
     await owner.evaluate(async () => {
       const worker = (window as any).__cacheLock as Worker;
@@ -531,6 +550,15 @@ try {
   await owner.locator('#mode-description').filter({ hasText: '大家都已准备好' }).waitFor();
   assert.deepEqual(await diskJobs(), pausedJobs);
   proof.fullModeContinuation = { retained, prefixDownloads, readyReconnectKeepsDisk: true };
+  const welcomes = await owner.evaluate(() => (window as any).__welcomes);
+  await owner.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  });
+  await owner.waitForFunction((before) => (window as any).__welcomes > before, welcomes);
+  await owner.locator('#mode-description').filter({ hasText: '大家都已准备好' }).waitFor();
+  assert.deepEqual(await diskJobs(), pausedJobs);
+  proof.persistedPageLifecycleKeepsDisk = true;
   await owner.locator('#video').evaluate((video: HTMLVideoElement) => {
     const missing = new URL(video.currentSrc);
     missing.pathname = missing.pathname.replace(/[^/]+$/, 'missing.mp4');

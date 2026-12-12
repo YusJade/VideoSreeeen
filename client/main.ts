@@ -11,7 +11,8 @@ import { Latencies } from './latency';
 import { PlaybackHealth } from './playback-health';
 import { PlaybackClock } from './playback-clock';
 import { canSeekPlayback } from './playback-buffer';
-import { nextStartReady, waitForFirstVideoFrame } from './playback-startup';
+import { PlaybackOperations } from './playback-operations';
+import { nextStartReady, PlayerStartup } from './playback-startup';
 import { describePlaybackError, sourceDiagnostics, waitForPlayable } from './playback-source';
 import { DanmakuFeed } from './danmaku';
 import '../shared/danmaku.js';
@@ -363,9 +364,7 @@ const biliExtension = new BilibiliExtension();
 let sourceFailed = false;
 let localRetry: AbortController | null = null;
 let sourceTimedOut = false;
-let playerStartup: AbortController | null = null;
-let playerFirstFrameReady = false;
-let playerPriming = false;
+let playerStartup: PlayerStartup | null = null;
 let frameReadySent = '';
 let automaticSeeks = 0,
   explicitSeeks = 0;
@@ -422,11 +421,13 @@ let hls: Hls | null = null,
   catchingUp = false,
   lastRevision = -1,
   siteOpen = false,
-  pendingControl = false,
+  legacyOperations = true,
   playerGeneration = 0;
+const operations = new PlaybackOperations();
 let hlsIssue: { type: HlsError['type']; detail: HlsError['details']; status?: number } | null =
   null;
-const HLS_START_TIMEOUT_MS = 20000;
+let cacheEntry = '';
+
 const siteActions = new SiteActions();
 let nativeBusy = false,
   siteSample: Sample | null = null,
@@ -456,7 +457,7 @@ const seekControls = new SeekControls(
     enabled:
       !!room?.media &&
       connected &&
-      !pendingControl &&
+      !operations.pending &&
       !sourceFailed &&
       !localRetry &&
       !hasPendingPreview() &&
@@ -507,7 +508,7 @@ function applyMovieSound(_gain: number, muted: boolean) {
   movieSound.maximum = monitoring && publisherMonitor ? 2 : movieBoost.maximum;
   const routed = movieBoost.apply(
     movieSound.effective,
-    muted || (target === video && playerPriming),
+    muted || (target === video && !!playerStartup?.priming),
     movieSound.level > 1,
   );
   movieSound.maximum = monitoring && publisherMonitor ? 2 : movieBoost.maximum;
@@ -515,7 +516,7 @@ function applyMovieSound(_gain: number, muted: boolean) {
   video.volume = audio.volume = Math.min(1, gain);
   audio.muted = muted || (target === audio && routed);
   video.muted =
-    playerPriming ||
+    !!playerStartup?.priming ||
     preview ||
     !!audio.getAttribute('src') ||
     muted ||
@@ -566,9 +567,16 @@ function operation(message: Record<string, unknown>) {
     toast('请先创建或加入房间');
     return;
   }
-  pendingControl = true;
-  if (!send({ ...message, base: room.revision, op: crypto.randomUUID() } as ClientMessage))
-    pendingControl = false;
+  const op = crypto.randomUUID();
+  const decision = operations.begin(message, room.revision, op);
+  if (decision === 'busy') return toast('正在同步上一次操作，请稍后重试');
+  if (decision !== 'send') return;
+  if (!send({ ...message, base: room.revision, op } as ClientMessage)) return operations.reset();
+  operations.watch(op, () => {
+    send({ type: 'snapshot' });
+    toast('操作确认超时，已请求最新房间状态');
+    render();
+  });
 }
 function control(action: 'play' | 'pause' | 'seek' | 'rate', extra: Record<string, number> = {}) {
   // Screen capture has no access to the source player's timeline or controls.
@@ -783,6 +791,8 @@ async function connect(kind: 'create' | 'join', reconnect = false) {
           retries = 0;
           memberId = message.memberId;
           frameReadySent = '';
+          legacyOperations = !message.operationAck;
+          operations.reset();
           resume = message.resume;
           restoring = null;
           tabSessions.save({
@@ -799,16 +809,25 @@ async function connect(kind: 'create' | 'join', reconnect = false) {
           connectionView('同步连接正常', true);
           resolve();
         } else if (message.type === 'state') {
-          pendingControl = false;
+          const next = operations.acknowledge(message.op, message.room.revision, legacyOperations);
+          const sameFilm =
+            room?.media?.id === message.room.media?.id && room?.epoch === message.room.epoch;
+          if (!sameFilm) operations.reset();
           adopt(message.room);
+          if (next && sameFilm) operation(next);
         } else if (message.type === 'kicked') {
           $('leave-button').click();
           toast(message.message);
         } else if (message.type === 'error') {
+          if (welcomed && !operations.reject(message.op, legacyOperations)) {
+            if (message.room) adopt(message.room);
+            toast(message.message);
+            return;
+          }
           if (selectedPeerMovie && room?.media?.url !== selectedPeerMovie.url)
             selectedPeerMovie = undefined;
           nextAutoplay = null;
-          pendingControl = false;
+          operations.reset();
           stoppingBroadcast = false;
           const rejectedBroadcastUrl = pendingBroadcastUrl;
           if (message.room) adopt(message.room);
@@ -841,7 +860,7 @@ async function connect(kind: 'create' | 'join', reconnect = false) {
             if (
               clock &&
               room &&
-              !pendingControl &&
+              !operations.pending &&
               clock.mediaId === (room.media?.id ?? null) &&
               clock.epoch === room.epoch &&
               clock.revision === room.playback.revision &&
@@ -919,7 +938,7 @@ async function connect(kind: 'create' | 'join', reconnect = false) {
       broadcast.close();
       liveRelay.close();
       publisher?.pause();
-      pendingControl = false;
+      operations.reset();
       connectionView('连接已断开');
       video.pause();
       audio.pause();
@@ -1050,7 +1069,7 @@ function adopt(snapshot: Snapshot) {
   startNextWhenReady();
 }
 function startNextWhenReady() {
-  if (!nextAutoplay || !connected || !room?.media || pendingControl) return;
+  if (!nextAutoplay || !connected || !room?.media || operations.pending) return;
   if (room.code !== nextAutoplay.code) {
     nextAutoplay = null;
     return;
@@ -1065,7 +1084,7 @@ function startNextWhenReady() {
   if (
     siteOpen
       ? (siteSample?.readyState ?? 0) < 2
-      : !playerFirstFrameReady || video.seeking || video.readyState < 2
+      : !playerStartup?.ready || video.seeking || video.readyState < 2
   )
     return;
   if (
@@ -1087,7 +1106,7 @@ function reportFrameReady() {
     return;
   const ready = siteOpen
     ? !!siteSample?.available && (siteSample.readyState ?? 0) >= 2
-    : playerFirstFrameReady;
+    : !!playerStartup?.ready;
   const key = `${memberId}:${room.media.id}:${room.epoch}:${ready}`;
   if (
     key !== frameReadySent &&
@@ -1210,7 +1229,7 @@ function renderLiveStatus() {
   const preview = hasPendingPreview();
   if (!sharing && room?.media?.source && room.mode === 'stream' && !sourceFailed && !preview) {
     const waiting = nextAutoplay?.url === room.media.url && room.playback.intent === 'snapshot';
-    const loading = !siteOpen && loadedMedia === room.media.id && !playerFirstFrameReady;
+    const loading = !siteOpen && loadedMedia === room.media.id && !playerStartup?.ready;
     badge.hidden = !waiting && !loading;
     badge.textContent = loading ? '正在加载视频画面…' : waiting ? '正在准备下一集…' : '';
     badge.title = waiting ? '首次起播等待观众首帧，最长约 8 秒；后续缓冲只影响本机。' : '';
@@ -1333,7 +1352,7 @@ function render() {
     !media ||
     !!media.broadcast ||
     !['bilibili', 'xifan', 'mgn', 'dilidili'].includes(media.provider);
-  nextButton.disabled = !connected || pendingControl || nextBusy;
+  nextButton.disabled = !connected || operations.pending || nextBusy;
   nextButton.textContent = nextBusy
     ? '正在切换…'
     : media?.provider === 'bilibili'
@@ -1382,7 +1401,8 @@ function render() {
   $('copy-playback-diagnostics').hidden = !localFailure;
 
   const waitingForLocalMovie =
-    !!media?.peerFile && (loadedKind !== 'cache' || (matching && !room?.cacheReady));
+    room?.mode === 'cache' &&
+    (loadedKind !== 'cache' || !playerStartup?.ready || cachePlaybackFailed || !room.cacheReady);
   $<HTMLButtonElement>('play-button').disabled =
     !room?.media || blocked || preview || waitingForLocalMovie;
   for (const id of ['play-button', 'position', 'seek', 'duration', 'rate'])
@@ -1430,9 +1450,9 @@ function render() {
       : '';
   renderLiveStatus();
   $<HTMLButtonElement>('peer-movie-button').disabled =
-    !joined || !peerMoviesEnabled || !!preparingPeerMovie || pendingControl;
+    !joined || !peerMoviesEnabled || !!preparingPeerMovie || operations.pending;
   $<HTMLButtonElement>('local-sync-button').disabled =
-    !connected || !localFilmEnabled || !!preparingPeerMovie || pendingControl;
+    !connected || !localFilmEnabled || !!preparingPeerMovie || operations.pending;
   const replaceLocal = $<HTMLButtonElement>('local-sync-replace');
   replaceLocal.hidden = !matching || !!room?.finished || media?.sharedBy !== memberId;
   replaceLocal.disabled = $<HTMLButtonElement>('local-sync-button').disabled;
@@ -1581,7 +1601,9 @@ function render() {
         ? '网络不稳时再开启，看完自动清理。'
         : '先选择允许下载的视频源。';
   const mine = room?.members.find((m) => m.id === memberId)?.cache;
-  const needsCache = !!caching && (!room?.cacheReady || loadedKind !== 'cache');
+  const needsCache =
+    !!caching &&
+    (!room?.cacheReady || loadedKind !== 'cache' || cachePlaybackFailed || !playerStartup?.ready);
   $('cache-overlay').hidden = !needsCache || preview;
   $('cache-overlay').classList.toggle('cache-failed', mine?.state === 'error');
   $('cache-progress').parentElement!.hidden = matching || cache.servingOriginal;
@@ -1681,6 +1703,19 @@ function render() {
       $<HTMLButtonElement>('local-sync-button').disabled ||
       (!!mine && mine.state === 'ready' && !cachePlaybackFailed);
   }
+  if (
+    caching &&
+    cacheEntry &&
+    !playerStartup?.ready &&
+    !cachePlaybackFailed &&
+    !room?.finished &&
+    mine?.state !== 'error'
+  ) {
+    $('cache-title').textContent = '正在准备本机播放';
+    $('cache-description').textContent = '正在检查首帧和音轨，已下载的内容会保留。';
+    $<HTMLButtonElement>('cache-button').disabled = true;
+    $('cache-button').textContent = '正在准备…';
+  }
   $('extract-button').hidden =
     !isNative ||
     !room?.media ||
@@ -1695,7 +1730,9 @@ function render() {
   );
   $<HTMLSelectElement>('rate').value = String(room?.playback.rate ?? 1);
   if (caching && !room?.cacheReady && !preview) {
-    video.pause();
+    // Room snapshots may arrive while a muted decoder is waiting for its first frame.
+    // Cancelling that play() here deadlocks the very barrier we're waiting on.
+    if (!playerStartup?.priming) video.pause();
     audio.pause();
   }
   void resizeSite();
@@ -1838,8 +1875,8 @@ async function clearPlayback(keepSite = false, keepPreview = false) {
   cachePlaybackFailed = false;
   playerStartup?.abort();
   playerStartup = null;
-  playerFirstFrameReady = false;
-  playerPriming = false;
+  cacheEntry = '';
+
   previewSource = undefined;
   seekControls.reset();
   automaticSeeks = explicitSeeks = 0;
@@ -1884,10 +1921,10 @@ async function stopCachedPlayback() {
   lastCacheProgress = null;
   cachePlaybackFailed = false;
   if (loadedKind === 'cache') {
+    cacheEntry = '';
     playerStartup?.abort();
     playerStartup = null;
-    playerFirstFrameReady = false;
-    playerPriming = false;
+
     previewSource = undefined;
     seekControls.reset();
     hls?.destroy();
@@ -1973,7 +2010,9 @@ async function retryLocalVideo() {
         (media.provider === 'bilibili' && media.sharedBy === memberId))
         ? await fetchResolvedSite(media, request.signal)
         : media;
+    request.signal.throwIfAborted();
     if (!current()) return;
+    clearTimeout(timeout);
     if (
       !(await setPlayer(
         !direct ? mediaPath('video') : resolved.source!.video,
@@ -1984,19 +2023,11 @@ async function retryLocalVideo() {
       throw new Error('本机视频连接未能就绪');
     if (!current()) return;
     render();
-    const ready =
-      media.source.kind === 'hls' && playerStartup
-        ? waitForFirstVideoFrame(video, AbortSignal.any([request.signal, playerStartup.signal]))
-        : waitForPlayable(video, request.signal);
-    await Promise.all([
-      ready,
-      ...(media.source.audio ? [waitForPlayable(audio, request.signal)] : []),
-    ]);
-    if (!current()) return;
     sourceFailed = false;
     lastRevision = -1;
   } catch (cause) {
     if (localRetry !== request) return;
+    if (sourceFailed) return;
     sourceFailed = true;
     sourceTimedOut = cause instanceof DOMException && cause.name === 'TimeoutError';
     video.hidden = true;
@@ -2009,12 +2040,15 @@ async function retryLocalVideo() {
     }
   }
 }
-async function setPlayer(src: string, audioSrc?: string, isHls = false) {
+async function setPlayer(
+  src: string,
+  audioSrc?: string,
+  isHls = false,
+  attempt = 0,
+): Promise<boolean> {
   movieBoost.reset();
   playerStartup?.abort();
-  playerFirstFrameReady = false;
-  playerPriming = true;
-  const startup = new AbortController();
+  const startup = new PlayerStartup(attempt);
   playerStartup = startup;
   previewSource = undefined;
   seekControls.reset();
@@ -2022,109 +2056,106 @@ async function setPlayer(src: string, audioSrc?: string, isHls = false) {
   sourceTimedOut = false;
   hlsIssue = null;
   const generation = ++playerGeneration;
-  const hlsStream = isHls && loadedKind === 'stream';
-  const failHls = (cause: Error) => {
-    if (startup.signal.aborted || generation !== playerGeneration) return;
-    sourceFailed = true;
-    sourceTimedOut = cause.name === 'TimeoutError';
-    playerPriming = false;
+  const cached = loadedKind === 'cache';
+
+  lastRevision = -1;
+  const current = () =>
+    !startup.signal.aborted && generation === playerGeneration && playerStartup === startup;
+  const fail = (cause: Error) => {
+    if (!current()) return;
+    const timeout = cause.name === 'TimeoutError';
+    const starting = !startup.ready;
     startup.abort(cause);
     hls?.stopLoad();
     video.pause();
     audio.pause();
-    video.hidden = true;
-    render();
-  };
-  try {
-    await preparePublicVideo(src);
-  } catch {
-    if (generation === playerGeneration) {
+    if (timeout && attempt === 0 && !localRetry && starting && connected) {
+      void setPlayer(src, audioSrc, isHls, 1);
+      return;
+    }
+    sourceTimedOut = timeout;
+    if (cached) {
+      cachePlaybackFailed = true;
+      if (lastCacheProgress) cacheProgress(lastCacheProgress, true);
+    } else {
       sourceFailed = true;
       video.hidden = true;
-      render();
     }
-    return false;
-  }
-  if (generation !== playerGeneration) return;
-  hls?.destroy();
-  hls = null;
-  video.hidden = false;
-  $('browser-hint').hidden = true;
-  $('native-stage').hidden = true;
-  if (audioSrc) {
-    audio.preload = 'auto';
-    audio.src = audioSrc;
-    video.muted = true;
-  } else {
-    audio.removeAttribute('src');
-    audio.load();
-    video.muted = false;
-  }
-  video.preload = 'auto';
-  if (isHls) {
-    const { default: Hls } = await import('hls.js');
-    if (generation !== playerGeneration) return;
-    if (Hls.isSupported()) {
-      hls = new Hls({ maxBufferLength: 30, backBufferLength: 15, enableWorker: false });
-      const instance = hls;
-      let recoveries = 0;
-      hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (generation !== playerGeneration || startup.signal.aborted) return;
-        const code = data.response?.code;
-        hlsIssue = {
-          type: data.type,
-          detail: data.details,
-          ...(code && code >= 100 && code <= 599 ? { status: code } : {}),
-        };
-        if (!data.fatal) return;
-        if (recoveries < 2 && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          recoveries++;
-          if (
-            data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
-            data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT
-          )
-            instance.loadSource(src);
-          else instance.startLoad(video.currentTime, true);
-        } else if (recoveries < 2 && data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          recoveries++;
-          instance.recoverMediaError();
-        } else if (hlsStream) failHls(new Error('视频流加载失败'));
-        else toast('视频流加载失败：' + data.details);
-      });
-      hls.loadSource(src);
-      hls.attachMedia(video);
+    render();
+  };
+  const stopDeadline = startup.watch(!!localRetry, fail);
+  try {
+    await preparePublicVideo(src, startup.signal);
+    if (!current()) return false;
+    hls?.destroy();
+    hls = null;
+    video.hidden = false;
+    $('browser-hint').hidden = true;
+    $('native-stage').hidden = true;
+    if (audioSrc) {
+      audio.preload = 'auto';
+      audio.src = audioSrc;
+      video.muted = true;
+    } else {
+      audio.removeAttribute('src');
+      audio.load();
+      video.muted = false;
+    }
+    video.preload = 'auto';
+    if (isHls) {
+      const { default: Hls } = await import('hls.js');
+      if (!current()) return false;
+      if (Hls.isSupported()) {
+        hls = new Hls({ maxBufferLength: 30, backBufferLength: 15, enableWorker: false });
+        const instance = hls;
+        let recoveries = 0;
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+          if (generation !== playerGeneration || startup.signal.aborted) return;
+          const code = data.response?.code;
+          hlsIssue = {
+            type: data.type,
+            detail: data.details,
+            ...(code && code >= 100 && code <= 599 ? { status: code } : {}),
+          };
+          if (!data.fatal) return;
+          if (recoveries < 2 && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            recoveries++;
+            if (
+              data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+              data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT
+            )
+              instance.loadSource(src);
+            else instance.startLoad(video.currentTime, true);
+          } else if (recoveries < 2 && data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            recoveries++;
+            instance.recoverMediaError();
+          } else fail(new Error('视频流加载失败'));
+        });
+        hls.loadSource(src);
+        hls.attachMedia(video);
+      } else video.src = src;
     } else video.src = src;
-  } else video.src = src;
-  if (!hls) video.load();
-  const firstFrameSignal = hlsStream
-    ? AbortSignal.any([startup.signal, AbortSignal.timeout(HLS_START_TIMEOUT_MS)])
-    : startup.signal;
-  const firstFrame = waitForFirstVideoFrame(video, firstFrameSignal).then(() => {
-    if (!startup.signal.aborted && generation === playerGeneration && playerStartup === startup) {
-      video.pause();
-      playerPriming = false;
-    }
-  });
-  void Promise.all([firstFrame, ...(audioSrc ? [waitForPlayable(audio, startup.signal)] : [])])
-    .then(() => {
-      if (startup.signal.aborted || generation !== playerGeneration || playerStartup !== startup)
-        return;
-      playerFirstFrameReady = true;
-      movieSound.apply();
-      reportFrameReady();
-      applyPlayback(true);
-      startNextWhenReady();
-      render();
-    })
-    .catch((cause: Error) => {
-      if (hlsStream) failHls(cause);
-    });
-  previewSource = { src, hls: isHls };
-  movieSound.apply();
-  // Some HEVC decoders do not submit a paused first frame. Prime one muted
-  // frame locally, then pause it until the room starts; never play its audio.
-  playElement(video);
-  return true;
+    if (!hls) video.load();
+    const ready = startup.decode(video, audioSrc ? audio : undefined, current);
+    previewSource = { src, hls: isHls };
+    movieSound.apply();
+    playElement(video);
+    await ready;
+    if (!current()) return false;
+
+    movieSound.apply();
+    if (cached && lastCacheProgress) cacheProgress(lastCacheProgress, true);
+    reportFrameReady();
+    applyPlayback(true);
+    startNextWhenReady();
+    render();
+    return true;
+  } catch (cause) {
+    fail(cause instanceof Error ? cause : new Error('播放器初始化失败'));
+    return false;
+  } finally {
+    stopDeadline();
+  }
 }
 async function loadStream(media: NonNullable<Snapshot['media']>) {
   const epoch = room?.epoch;
@@ -2191,8 +2222,10 @@ async function loadStream(media: NonNullable<Snapshot['media']>) {
   }
 }
 function applyPlayback(_explicit = false) {
-  if (hasPendingPreview()) return;
-  if (!room || !connected || pendingControl || (room.mode === 'cache' && !room.cacheReady)) return;
+  if (hasPendingPreview() || sourceFailed || cachePlaybackFailed || playerStartup?.signal.aborted)
+    return;
+  if (!room || !connected || operations.pending || (room.mode === 'cache' && !room.cacheReady))
+    return;
   reportFrameReady();
   const playback = room.playback,
     target = currentPosition();
@@ -2260,14 +2293,14 @@ function applyPlayback(_explicit = false) {
     (video.ended && room.members.find((m) => m.id === memberId)?.ended)
   )
     return;
-  if (playerStartup && !playerFirstFrameReady && loadedMedia === room.media?.id) {
+  if (playerStartup && !playerStartup.ready && loadedMedia === room.media?.id) {
     if ((seek || initial) && !video.seeking && Math.abs(video.currentTime - target) > 0.12)
       video.currentTime = Math.min(
         target,
         Number.isFinite(video.duration) ? Math.max(0, video.duration - 0.01) : target,
       );
     if (seek || initial) lastRevision = playback.revision;
-    if (!playerPriming) video.pause();
+    if (!playerStartup?.priming) video.pause();
     audio.pause();
     return;
   }
@@ -2922,6 +2955,30 @@ function cacheProgress(event: NativeCache, force = false) {
     selectedPeerMovie = undefined;
   if (!connected) return; // Keep downloading locally; authentication must precede publishing.
   if (event.state !== 'error') cacheNote = event.error ?? '';
+  const entry = lastCacheProgress.entry;
+  if (event.state !== 'error' && (event.state === 'ready' || event.parts?.length)) {
+    if (entry && cacheEntry !== entry) {
+      cacheEntry = entry;
+      cachePlaybackFailed = false;
+      loadedKind = 'cache';
+      loadedMedia = room.media.id;
+      siteOpen = false;
+      void nativeCall('closeSite').catch(() => {});
+      void setPlayer(entry, lastCacheProgress.audio, entry.includes('.m3u8'));
+    }
+    // Keep verified hashes locally until the decoder has produced a frame.
+    if (!entry || !playerStartup?.ready || cachePlaybackFailed) {
+      event = {
+        ...event,
+        state: cachePlaybackFailed ? 'error' : 'downloading',
+        error: cachePlaybackFailed ? '本机播放未就绪，已保留缓存。请重试本机播放。' : undefined,
+        parts: undefined,
+        fingerprint: undefined,
+        window: undefined,
+        entry: undefined,
+      };
+    }
+  }
   const now = performance.now();
   const signature = [
     event.jobId,
@@ -2957,22 +3014,6 @@ function cacheProgress(event: NativeCache, force = false) {
       ...(event.filmEdition ? { filmEdition: event.filmEdition } : {}),
       ...(event.error ? { error: event.error } : {}),
     });
-  }
-  const entry = lastCacheProgress.entry;
-  if (
-    entry &&
-    event.state !== 'error' &&
-    (event.state === 'ready' || event.parts?.length) &&
-    (video.getAttribute('src') !== entry || !!video.error || cachePlaybackFailed)
-  ) {
-    cachePlaybackFailed = false;
-    loadedKind = 'cache';
-    loadedMedia = room.media.id;
-    siteOpen = false;
-    void nativeCall('closeSite').catch(() => {});
-    void setPlayer(entry, lastCacheProgress.audio, entry.includes('.m3u8')).then(() =>
-      applyPlayback(true),
-    );
   }
 }
 onNative((type, data) => {
@@ -3047,6 +3088,23 @@ $('copy-video-diagnostics').onclick = () => {
             boost: movieBoost.state,
           },
           sourceTimedOut,
+          startup: {
+            stage: playerStartup?.stage ?? 'idle',
+            retries: playerStartup?.attempt ?? 0,
+            ready: !!playerStartup?.ready,
+            cachePlaybackFailed,
+          },
+          cache:
+            room?.mode === 'cache'
+              ? {
+                  state: lastCacheProgress?.state ?? 'idle',
+                  bytes: lastCacheProgress?.bytes ?? 0,
+                  retainedBytes: lastCacheProgress?.retainedBytes,
+                  completedParts: lastCacheProgress?.parts?.length ?? 0,
+                  window: lastCacheProgress?.window,
+                  retryPending: cache.retryPending,
+                }
+              : undefined,
           hls: hlsIssue,
           corrections: { automaticSeeks, explicitSeeks },
           clock: playbackClock.diagnostics(performance.now()),
@@ -3213,7 +3271,7 @@ $('source-form').onsubmit = (event) => {
   }
 };
 $('next-episode').onclick = () => {
-  if (!room?.media || !connected || nextBusy || pendingControl || room.media.broadcast) return;
+  if (!room?.media || !connected || nextBusy || operations.pending || room.media.broadcast) return;
   const scope = { code: room.code, media: room.media.id, member: memberId, url: room.media.url };
   cancelSourceResolution();
   const controller = new AbortController();
@@ -3558,6 +3616,7 @@ function startCache() {
       return;
     }
     if (cachePlaybackFailed && lastCacheProgress?.entry && cache.jobId === cacheContext.jobId) {
+      cacheEntry = '';
       cacheProgress(lastCacheProgress, true);
       render();
       return;
@@ -3650,19 +3709,27 @@ function startCache() {
   })();
 }
 const ended = () => {
+  if (playerStartup && !playerStartup.ready) return;
   if (room?.media && video.duration && video.currentTime >= video.duration - 2)
     send({
       type: 'ended',
+      playbackRevision: lastRevision < 0 ? room.playback.revision : lastRevision,
       mediaId: room.media.id,
       epoch: room.epoch,
       position: video.currentTime,
       duration: video.duration,
     });
-  if (loadedKind === 'cache' && room?.cacheSliding) cache.advance(video.currentTime, true);
+  // Keep the final batch seekable until the room confirms cleanup.
 };
 video.onended = ended;
 video.addEventListener('timeupdate', () => {
-  if (loadedKind === 'cache' && room?.cacheSliding && !video.ended)
+  if (
+    loadedKind === 'cache' &&
+    playerStartup?.ready &&
+    !cachePlaybackFailed &&
+    room?.cacheSliding &&
+    !video.ended
+  )
     cache.advance(
       audio.getAttribute('src')
         ? Math.min(video.currentTime, audio.currentTime)
@@ -3707,6 +3774,7 @@ function playbackError(event: Event) {
   // Only the current element's real error may block the active video.
   if (!(event.currentTarget as HTMLMediaElement).error) return;
   if (!video.getAttribute('src')) return;
+  if (playerStartup && !playerStartup.ready) return;
   if (room?.mode === 'stream') {
     sourceFailed = true;
     video.pause();
@@ -3720,6 +3788,7 @@ function playbackError(event: Event) {
     !!cache.jobId &&
     cacheContext?.jobId === cache.jobId
   ) {
+    if (cachePlaybackFailed) return;
     cachePlaybackFailed = true;
     video.pause();
     audio.pause();
@@ -3883,11 +3952,6 @@ window.addEventListener(
 document.addEventListener('fullscreenchange', () => {
   void resizeSite();
 });
-window.addEventListener('beforeunload', () => {
-  connectionGeneration++;
-  desiredSession = false;
-  ws?.close();
-});
 window.addEventListener('pageshow', (event) => {
   if (event.persisted && room && resume && !connected) {
     desiredSession = true;
@@ -3901,12 +3965,25 @@ window.addEventListener('hashchange', () => {
     openDialog('join');
   }
 });
-window.addEventListener('pagehide', () => {
+window.addEventListener('pagehide', (event) => {
+  connectionGeneration++;
+  desiredSession = false;
+  clearTimeout(reconnectTimer);
+  const closing = ws;
+  ws = null; // Ignore late close handlers that would clear a suspended cache.
+  connected = false;
+  closing?.close();
+  operations.reset();
+  if (event.persisted) {
+    peers.suspend();
+    video.pause();
+    audio.pause();
+  }
   seekControls.reset();
   voice.leave();
   cancelSourceResolution();
   releasePublisher();
-  void cache.clear().catch(() => {});
+  if (!event.persisted) void cache.clear().catch(() => {});
 });
 setInterval(() => {
   renderLiveStatus();
@@ -3958,7 +4035,7 @@ setInterval(() => {
         !room.media.broadcast &&
         sample.available &&
         sample.source &&
-        !pendingControl &&
+        !operations.pending &&
         autoSharedMedia !== expectedMediaId
       ) {
         autoSharedMedia = expectedMediaId;
@@ -3974,6 +4051,7 @@ setInterval(() => {
         if (sample.position !== undefined && sample.duration)
           send({
             type: 'ended',
+            playbackRevision: lastRevision < 0 ? room.playback.revision : lastRevision,
             mediaId: room.media.id,
             epoch: room.epoch,
             position: sample.position,

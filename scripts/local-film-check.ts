@@ -61,7 +61,7 @@ const config = (await (await fetch(origin + '/config')).json()) as {
 assert.equal(config.localFilm, true);
 if (!process.env.VS_PUBLIC_URL) assert.equal(config.fileRelay, true);
 const browser = await chromium.launch({
-  channel: 'msedge',
+  channel: process.platform === 'win32' ? 'msedge' : 'chrome',
   args: ['--mute-audio', '--autoplay-policy=no-user-gesture-required'],
 });
 const file = '.local/cache-window-fixture.mp4',
@@ -189,11 +189,68 @@ try {
   }
   await matchHost.locator('#member-count').filter({ hasText: '2' }).waitFor();
   assert.equal(await matchHost.locator('#cache-overlay').isVisible(), true);
+  // Simulate a decoder that never submits its first frame. The new player must
+  // reuse the selected File and the room must not unlock before recovery.
+  const stall = process.env.VS_STALL_FIRST_FRAME === '1';
+  if (stall)
+    await matchGuest.evaluate(() => {
+      const video = document.querySelector<HTMLVideoElement>('#video')!;
+      video.addEventListener('loadstart', () => {
+        video.dataset.loads = String(Number(video.dataset.loads || 0) + 1);
+      });
+      const request = video.requestVideoFrameCallback.bind(video);
+      video.requestVideoFrameCallback = (callback) => {
+        video.requestVideoFrameCallback = request;
+        return request(() => {
+          video.pause();
+          video.dataset.stalledSource = video.currentSrc;
+        });
+      };
+    });
   await matchGuest
     .locator('#local-sync-input')
     .setInputFiles(config.filmEditions ? matchingFile : file);
-  await matchGuest.locator('#cache-overlay').waitFor({ state: 'hidden' });
+  if (stall) {
+    await matchGuest.waitForFunction(
+      () => !!document.querySelector<HTMLVideoElement>('#video')?.dataset.stalledSource,
+    );
+    await matchGuest.waitForTimeout(800);
+    assert.ok(await matchHost.locator('#cache-overlay').isVisible());
+    assert.ok(await matchHost.locator('#play-button').isDisabled());
+  }
+  await matchGuest
+    .locator('#cache-overlay')
+    .waitFor({ state: 'hidden' })
+    .catch(async (error) => {
+      for (const page of [matchHost, matchGuest])
+        console.log(
+          await page.evaluate(() => {
+            const v = document.querySelector<HTMLVideoElement>('#video')!;
+            return {
+              title: document.querySelector('#cache-title')?.textContent,
+              hint: document.querySelector('#cache-description')?.textContent,
+              time: v.currentTime,
+              ready: v.readyState,
+              paused: v.paused,
+              error: v.error?.code,
+              frames: v.getVideoPlaybackQuality().totalVideoFrames,
+              sameSource: v.currentSrc === v.dataset.stalledSource,
+              loads: v.dataset.loads,
+              toast: document.querySelector('#toast')?.textContent,
+            };
+          }),
+        );
+      throw error;
+    });
   await matchHost.locator('#cache-overlay').waitFor({ state: 'hidden' });
+  if (stall) {
+    assert.ok(
+      await stage(matchGuest).evaluate(
+        (v: HTMLVideoElement) => v.currentSrc === v.dataset.stalledSource,
+      ),
+    );
+    console.log(JSON.stringify({ stalledFrameRecoveredWithSameFile: true }));
+  }
   await matchHost.locator('#play-button').click();
   await Promise.all([playTime(matchHost, 0.4), playTime(matchGuest, 0.4)]).catch(async (error) => {
     const pages = await Promise.all(

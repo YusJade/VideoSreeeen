@@ -1,5 +1,12 @@
 # 0.4.0 验证记录
 
+## 2026-12-12 多人播放恢复
+
+- 本地 Node 和 Miniflare 隔离房间使用两份不同编码的同片样本。运行 `npm run test:local-film`，设置 `VS_STALL_FIRST_FRAME=1` 可拦截观众首次画面回调，检查放行时机、原文件复用与同步控制。设置 `VS_TEST_FILM_WORKER=1` 前需先运行 `npm run worker:check`。使用 FFmpeg 生成短片，支持通过 `VS_FFMPEG` 指定可执行文件。
+- `npm run test:hls-recovery` 用本地生成的 HLS 模拟观众播放列表请求失败，检查本机重试后画面、音轨、进度及是否发送房间指令。CI 使用 Linux Chrome，本机使用静音 Edge。
+- `npm run test:cache-window` 默认验证三批，`VS_CACHE_PARTS=2` 验证两批。覆盖分块占用、已看片段释放、已删区间禁止跳转、整片校验及看完清理。手动派发持久化页面事件检查缓存目录是否保留，不能代表真机浏览器一定允许页面进入内存缓存。
+- `npm run test:voice` 使用合成音轨，在语音瞬断时发送聊天消息，检查退避及麦克风复用。未采集真实麦克风。
+
 2026-11-03 清理扩展主题默认装饰残留、对齐邀请入口、重整天光顶部材质，并统一按钮和聊天输入框边缘断层，见[主题材质修订](verification-theme-material-fixes.md)。
 
 2026-11-03 所有主题统一使用原版布局，删除主题专用控件搬移与网格，见[统一布局验收](verification-unified-theme-layout.md)。

@@ -61,7 +61,7 @@ export class DeviceCache {
   private sequential = new Set<string>();
   private parts: CacheParts = 1;
   private sliding = false;
-  private release?: (position: number, ended: boolean) => Promise<void>;
+  private release?: (position: number) => Promise<void>;
   private recovery = new CacheRecovery();
   private latest?: NativeCache;
   servingOriginal = false;
@@ -723,7 +723,7 @@ export class DeviceCache {
     }
     if (this.sliding) {
       let busy = false;
-      this.release = async (position, ended) => {
+      this.release = async (position) => {
         if (busy || signal.aborted || !Number.isFinite(position)) return;
         busy = true;
         try {
@@ -736,8 +736,7 @@ export class DeviceCache {
             const next = released + 1;
             if (fingerprints.length < Math.min(this.parts, next + 1)) break;
             const lower = Math.max(...layouts.map((layout) => layout.lower[next]!));
-            if (!ended && (next >= this.parts || position < lower + 1 || lower >= available().end))
-              break;
+            if (next >= this.parts || position < lower + 1 || lower >= available().end) break;
             for (let i = 0; i < files.length; i++) {
               const offsets = partOffsets(files[i]!.size, next, this.parts).filter(
                 (offset) => !bootstrap[i]!.includes(offset) && !removed[i]!.has(offset),
@@ -889,8 +888,8 @@ export class DeviceCache {
     if (isNative && previous) await nativeCall('cacheClear', { jobId: previous });
     if (name && 'caches' in window) await caches.delete(name);
   }
-  advance(position: number, ended = false) {
-    void this.release?.(position, ended);
+  advance(position: number) {
+    void this.release?.(position);
   }
   async sweep() {
     if (!isNative) await BrowserDiskCache.sweep();

@@ -35,6 +35,7 @@
     "worker:deploy": "wrangler deploy",
     "test:p2p": "tsx scripts/p2p-check.ts",
     "test:peer-movie": "node scripts/cache-window-fixture.mjs && tsx scripts/peer-movie-check.ts",
+    "test:hls-recovery": "node scripts/cache-window-fixture.mjs && tsx scripts/hls-recovery-check.ts",
     "test:local-film": "node scripts/cache-window-fixture.mjs && tsx scripts/local-film-check.ts",
     "test:cache-download": "tsx scripts/cache-download-check.ts",
     "test:cache-parts": "tsx scripts/cache-parts-check.ts",

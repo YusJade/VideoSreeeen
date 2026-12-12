@@ -230,6 +230,7 @@ export const clientMessageSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('ended'),
+    playbackRevision: z.number().int().nonnegative().optional(),
     mediaId: id,
     epoch: z.number().int().nonnegative(),
     position: z.number().finite().nonnegative(),
@@ -262,9 +263,9 @@ export const clientMessageSchema = z.discriminatedUnion('type', [
 export type ClientMessage = z.infer<typeof clientMessageSchema>;
 export type ServerMessage =
   | { type: 'kicked'; message: string }
-  | { type: 'welcome'; memberId: string; resume: string; room: Snapshot }
-  | { type: 'state'; room: Snapshot }
-  | { type: 'error'; code: string; message: string; room?: Snapshot }
+  | { type: 'welcome'; operationAck?: boolean; memberId: string; resume: string; room: Snapshot }
+  | { type: 'state'; op?: string; room: Snapshot }
+  | { type: 'error'; op?: string; code: string; message: string; room?: Snapshot }
   | { type: 'pong'; sentAt: number; clock?: PlaybackClock }
   | { type: 'probe'; nonce: string }
   | { type: 'latency'; members: Array<Pick<Member, 'id' | 'rtt' | 'rttAgeMs'>> }

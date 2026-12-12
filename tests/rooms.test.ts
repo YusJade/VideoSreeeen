@@ -418,10 +418,61 @@ test('缓存：加入新成员关闭门槛；恢复身份不恢复缓存 ready�
   f.rooms.act(f.room, f.first, { ...ended, position: 2 });
   assert.equal(f.first.ended, false);
   f.rooms.act(f.room, f.first, ended);
+  assert.equal(f.first.ended, false, 'Legacy end reports also require the room to reach the end');
+  f.rooms.act(f.room, f.first, {
+    type: 'control',
+    action: 'seek',
+    position: 119,
+    base: f.room.revision,
+    op: 'near-end',
+  });
+  f.rooms.act(f.room, f.first, ended);
   assert.equal(f.room.cleaned, false);
   f.rooms.act(f.room, restored.seat, ended);
   assert.equal(f.room.cleaned, true);
   assert.ok((f.a as unknown as Socket).messages.some((m) => m.type === 'cleanup'));
+});
+test('确认只发给操作者，回看后迟到的结束事件不能清理新进度', () => {
+  const { rooms, room, first, second, a, b, advance } = fixture();
+  rooms.act(room, first, { type: 'media', op: 'film', base: 0, media: direct });
+  const play = {
+    type: 'control' as const,
+    action: 'play' as const,
+    op: 'play',
+    base: room.revision,
+  };
+  rooms.act(room, first, play);
+  rooms.act(room, first, play);
+  const messages = (s: WebSocket) => (s as unknown as Socket).messages;
+  assert.equal(messages(a).at(-1).op, 'play');
+  assert.equal(messages(b).at(-1).op, undefined);
+  advance(120000);
+  const ended = {
+    type: 'ended' as const,
+    mediaId: room.media!.id,
+    epoch: room.epoch,
+    playbackRevision: room.playback.revision,
+    position: 120,
+    duration: 120,
+  };
+  rooms.act(room, second, {
+    type: 'control',
+    action: 'seek',
+    position: 5,
+    base: room.revision,
+    op: 'rewind',
+  });
+  for (const member of [first, second]) {
+    rooms.act(room, member, ended);
+    rooms.act(room, member, { ...ended, playbackRevision: room.playback.revision });
+    assert.equal(member.ended, false);
+  }
+  advance(115000);
+  rooms.act(room, first, ended);
+  assert.equal(first.ended, false);
+  for (const member of [first, second])
+    rooms.act(room, member, { ...ended, playbackRevision: room.playback.revision });
+  assert.ok(room.cleaned);
 });
 test('邀请鉴权、断线清理和空房间过期', () => {
   const f = fixture();
@@ -438,6 +489,13 @@ test('邀请鉴权、断线清理和空房间过期', () => {
 test('未看完成员离开后，已经看完的剩余成员仍能触发清理', () => {
   const f = fixture();
   f.rooms.act(f.room, f.first, { type: 'media', op: 'm', base: 0, media: direct });
+  f.rooms.act(f.room, f.first, {
+    type: 'control',
+    action: 'seek',
+    position: 119,
+    base: f.room.revision,
+    op: 'near-end',
+  });
   f.rooms.act(f.room, f.first, {
     type: 'ended',
     mediaId: f.room.media!.id,

@@ -250,6 +250,7 @@ export class WatchRoom extends DurableObject<Env> {
       return;
     }
     c.tokens--;
+    let operationId: string | undefined;
     try {
       const parsed = clientMessageSchema.safeParse(JSON.parse(raw));
       if (!parsed.success) {
@@ -257,6 +258,7 @@ export class WatchRoom extends DurableObject<Env> {
         throw new RoomError('invalid', '消息格式不正确');
       }
       const msg = parsed.data;
+      if ('op' in msg) operationId = msg.op;
       if (msg.type === 'create' || msg.type === 'join') {
         if (c.memberId) throw new RoomError('already_joined', '请先离开当前房间');
         let result;
@@ -289,6 +291,7 @@ export class WatchRoom extends DurableObject<Env> {
         result.seat.playbackReadyEvents = msg.capabilities?.includes('playback-ready-v1') === true;
         this.rooms.send(socket, {
           type: 'welcome',
+          operationAck: true,
           memberId: result.seat.id,
           resume: result.seat.resume,
           room: this.rooms.snapshot(result.room),
@@ -323,6 +326,7 @@ export class WatchRoom extends DurableObject<Env> {
     } catch (e) {
       this.rooms.send(socket, {
         type: 'error',
+        op: operationId,
         code: e instanceof RoomError ? e.code : 'invalid',
         message: e instanceof RoomError ? e.message : '无法处理消息',
         ...(c.memberId && this.room ? { room: this.rooms.snapshot(this.room) } : {}),

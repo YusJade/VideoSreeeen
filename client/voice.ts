@@ -178,13 +178,14 @@ export class RoomVoice {
     this.secret = secret;
     this.server = server;
     this.roomAvailable = !!room;
-    if (this.joined && !this.socket && this.roomAvailable) this.open();
+    if (this.joined && !this.socket && this.retry === undefined && this.roomAvailable) this.open();
     this.render();
   }
   suspendRoom() {
     this.roomAvailable = false;
     this.ready = false;
     clearTimeout(this.retry);
+    this.retry = undefined;
     this.batch = [];
     this.closeEncoder();
     this.localActivity.reset();
@@ -595,6 +596,7 @@ export class RoomVoice {
   private open() {
     if (!this.joined || !this.room || !this.roomAvailable || this.socket) return;
     clearTimeout(this.retry);
+    this.retry = undefined;
     this.closeEncoder();
     this.clearDecoders();
     this.ready = false;
@@ -763,7 +765,11 @@ export class RoomVoice {
       } else {
         this.state = this.stream ? '语音重连中，保留开麦状态' : '语音重连中';
         const delay = Math.min(10000, 750 * 2 ** Math.min(this.reconnects++, 4));
-        if (this.roomAvailable) this.retry = setTimeout(() => this.open(), delay);
+        if (this.roomAvailable)
+          this.retry = setTimeout(() => {
+            this.retry = undefined;
+            this.open();
+          }, delay);
       }
       this.render();
     };
@@ -947,6 +953,7 @@ export class RoomVoice {
     this.ready = false;
     this.reconnects = 0;
     clearTimeout(this.retry);
+    this.retry = undefined;
     clearInterval(this.timer);
     this.stopMicrophone();
     this.clearDecoders();

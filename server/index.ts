@@ -316,6 +316,7 @@ export function createApp(
         return;
       }
       tokens--;
+      let operationId: string | undefined;
       try {
         const parsed = clientMessageSchema.safeParse(JSON.parse(raw.toString()));
         if (!parsed.success) {
@@ -323,6 +324,7 @@ export function createApp(
           throw new RoomError('invalid', '消息格式不正确');
         }
         const msg = parsed.data;
+        if ('op' in msg) operationId = msg.op;
         if (msg.type === 'ping') {
           rooms.send(ws, {
             type: 'pong',
@@ -365,6 +367,7 @@ export function createApp(
           clearTimeout(authTimeout);
           rooms.send(ws, {
             type: 'welcome',
+            operationAck: true,
             memberId: seat.id,
             resume: seat.resume,
             room: rooms.snapshot(room),
@@ -384,6 +387,7 @@ export function createApp(
       } catch (e) {
         rooms.send(ws, {
           type: 'error',
+          op: operationId,
           code: e instanceof RoomError ? e.code : 'invalid',
           message: e instanceof RoomError ? e.message : '无法处理消息',
           ...(room ? { room: rooms.snapshot(room) } : {}),

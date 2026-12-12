@@ -18,7 +18,7 @@ await once(app.server, 'listening');
 const origin =
   process.env.VS_PUBLIC_URL || `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
 const browser = await chromium.launch({
-  ...(process.platform === 'win32' ? { channel: 'msedge' } : {}),
+  channel: process.platform === 'win32' ? 'msedge' : 'chrome',
   args: ['--mute-audio'],
 });
 const cacheHashes = (page: Page) =>
@@ -47,6 +47,7 @@ const cacheHashes = (page: Page) =>
 try {
   const host = await browser.newPage();
   const guest = await browser.newPage();
+  const autoResume = process.env.VS_PEER_AUTO_RESUME === '1';
   const closeChannel = process.env.VS_TEST_PEER_CHANNEL_CLOSE === '1';
   const iceFixture = process.env.VS_TEST_PEER_ICE;
   if (iceFixture) {
@@ -174,7 +175,11 @@ try {
     );
     if (closeChannel) await guest.evaluate('window.__cacheChannel.close()');
     await guest.evaluate('window.__allowOtherBlocks = true');
-    await guest.locator('#cache-button').click();
+    if (autoResume) {
+      const before = await host.evaluate<number>('window.__welcomes');
+      await host.evaluate('window.__roomSocket.close()');
+      await host.waitForFunction((n) => (window as any).__welcomes > n, before);
+    } else await guest.locator('#cache-button').click();
     for (const page of [host, guest]) {
       await page.locator('#cache-overlay').waitFor({ state: 'hidden', timeout: 45000 });
     }
@@ -196,12 +201,45 @@ try {
       const video = document.querySelector<HTMLVideoElement>('#video')!;
       return !video.paused && video.currentTime > position + 0.5;
     }, position);
+    // After the original provider has gone, a late viewer can only receive
+    // verified bytes from the previous viewer. The room's file relay is off.
+    let late: Page | undefined;
+    if (autoResume && !process.env.VS_PUBLIC_URL) {
+      await guest.locator('#play-button').click();
+      await guest.waitForFunction(() => document.querySelector<HTMLVideoElement>('#video')!.paused);
+      await guest.locator('#member-count').filter({ hasText: '1' }).waitFor();
+      late = await browser.newPage();
+      const lateTraffic: string[] = [];
+      late.on('request', (request) => {
+        if (/^https?:/.test(request.url()) && request.resourceType() === 'media')
+          lateTraffic.push('media');
+      });
+      late.on('websocket', (socket) => {
+        if (new URL(socket.url()).pathname === '/file-relay') lateTraffic.push('relay');
+      });
+      await late.goto(invite);
+      await late.locator('#name-input').fill('后来观众');
+      await late.locator('#join-button').click();
+      await late.locator('#cache-button').click();
+      await late.locator('#cache-overlay').waitFor({ state: 'hidden', timeout: 45000 });
+      assert.deepEqual(await cacheHashes(late), [hash(original)]);
+      assert.deepEqual(lateTraffic, []);
+      await guest.locator('#play-button').click();
+      await late.waitForFunction(() => {
+        const v = document.querySelector<HTMLVideoElement>('#video')!;
+        return !v.paused && v.currentTime > 1.5 && v.getVideoPlaybackQuality().totalVideoFrames > 3;
+      });
+    }
     const duration = await guest
       .locator('#video')
       .evaluate((video: HTMLVideoElement) => video.duration);
     await guest.locator('#seek').fill(String(duration - 0.7));
     await guest.locator('#seek').dispatchEvent('change');
     await guest.locator('#cache-title').filter({ hasText: '缓存已清理' }).waitFor();
+    if (late) {
+      await late.locator('#cache-title').filter({ hasText: '缓存已清理' }).waitFor();
+      assert.deepEqual(await cacheHashes(late), []);
+    }
     assert.deepEqual(await cacheHashes(guest), []);
     assert.deepEqual(await cacheHashes(host), []);
     assert.equal(hash(await readFile(fixture)), hash(original));
@@ -216,6 +254,8 @@ try {
         iceRestartRecovered: iceFixture === 'restart',
         channelClosedBeforeRetry: closeChannel,
         senderUsedOriginal: true,
+        lateViewerVerifiedFromGuest: !!late,
+        autoResumedAfterSenderReturned: autoResume,
       }),
     );
   }

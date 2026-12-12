@@ -558,7 +558,7 @@ export class Rooms {
     if ('op' in message) {
       const key = `${seat.id}:${message.op}`;
       if (room.ops.has(key)) {
-        this.send(seat.socket, { type: 'state', room: this.snapshot(room) });
+        this.send(seat.socket, { type: 'state', op: message.op, room: this.snapshot(room) });
         return;
       }
       if (message.base !== room.revision)
@@ -840,23 +840,20 @@ export class Rooms {
           !room.media ||
           room.media.id !== message.mediaId ||
           message.epoch !== room.epoch ||
+          (message.playbackRevision !== undefined &&
+            message.playbackRevision !== room.playback.revision) ||
+          positionAt(
+            room.playback.position,
+            room.playback.paused,
+            room.playback.rate,
+            this.now() - room.playback.at,
+          ) <
+            message.duration - 2 ||
           message.position < message.duration - 2 ||
           (room.media.duration && Math.abs(room.media.duration - message.duration) > 2)
         )
           return;
-        if (
-          room.media.peerFile &&
-          (!room.peerFileStarted ||
-            seat.cache.state !== 'ready' ||
-            positionAt(
-              room.playback.position,
-              room.playback.paused,
-              room.playback.rate,
-              this.now() - room.playback.at,
-            ) <
-              message.duration - 2)
-        )
-          return;
+        if (room.media.peerFile && (!room.peerFileStarted || seat.cache.state !== 'ready')) return;
         seat.ended = true;
         if (!room.media.duration) room.media.duration = message.duration;
         this.finishIfEveryoneEnded(room);
@@ -871,7 +868,11 @@ export class Rooms {
       room.ops.set(`${seat.id}:${message.op}`, true);
       if (room.ops.size > 512) room.ops.delete(room.ops.keys().next().value!);
     }
-    this.broadcast(room);
+    if ('op' in message) {
+      const state = { type: 'state' as const, room: this.snapshot(room) };
+      for (const member of room.members.values())
+        this.send(member.socket, member === seat ? { ...state, op: message.op } : state);
+    } else this.broadcast(room);
   }
   sweep() {
     for (const room of this.rooms.values()) {

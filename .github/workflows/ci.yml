@@ -27,6 +27,20 @@ jobs:
       - run: npm run build
       - run: npx playwright install --with-deps --only-shell chromium
       - run: npm run test:theme-layout
+      - name: Verify synchronized playback and first-frame recovery in isolated browsers
+        env:
+          VS_STALL_FIRST_FRAME: '1'
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          npm run test:local-film
+          npm run test:hls-recovery
+          npm run test:playback-clock
+          npm run test:playback-buffering
+          VS_TEST_PEER_CHANNEL_CLOSE=1 VS_PEER_AUTO_RESUME=1 npm run test:peer-movie
+          npm run test:cache-window
       - run: npm run check:worker
       - run: npm run worker:check
       - run: npm run test:worker

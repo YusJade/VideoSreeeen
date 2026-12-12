@@ -110,7 +110,7 @@ async function makePage(index: number) {
     AudioContext.prototype.createGain = function() { const gain = nativeGain.call(this); if (this === window.__voiceContext && !window.__voiceGain) { window.__voiceGain = gain; const meter = this.createAnalyser(); meter.fftSize = 4096; meter.smoothingTimeConstant = 0; gain.connect(meter); window.__voiceOutputAnalyser = meter; } return gain; };
     const Socket = WebSocket;
     window.WebSocket = class extends Socket {
-      constructor(url, protocols) { super(url, protocols); this.isVoice = new URL(url).pathname === '/voice'; if (this.isVoice) window.__voiceSockets.push(this); else if(new URL(url).pathname === '/ws') window.__roomSockets.push(this); }
+      constructor(url, protocols) { super(url, protocols); this.isVoice = new URL(url).pathname === '/voice'; if (this.isVoice) { this.createdAt = performance.now(); window.__voiceSockets.push(this); } else if(new URL(url).pathname === '/ws') window.__roomSockets.push(this); }
       set onmessage(callback) {
         if (!this.isVoice) { super.onmessage = callback; return; }
         let next = 0;
@@ -574,7 +574,21 @@ try {
   await audio(host, 1);
   // A transient connection reuses the still-live, explicitly enabled track.
   const beforeReconnectMicCalls = await guest.evaluate('window.__micCalls');
-  await guest.evaluate('window.__voiceSockets.at(-1).close(4001, "synthetic outage")');
+  const closedAt = await guest.evaluate(
+    () =>
+      new Promise<number>((resolve) => {
+        const socket = (window as any).__voiceSockets.at(-1);
+        socket.addEventListener('close', () => resolve(performance.now()), { once: true });
+        socket.close(4001, 'synthetic outage');
+      }),
+  );
+  await host.evaluate(() => {
+    const input = document.querySelector<HTMLTextAreaElement>('#chat-input')!;
+    input.value = '重连等待期间的聊天';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector<HTMLButtonElement>('#send-button')!.click();
+  });
+  await guest.locator('#chat-messages').filter({ hasText: '重连等待期间的聊天' }).waitFor();
   await guest.waitForFunction(
     () =>
       JSON.parse(document.querySelector<HTMLElement>('#voice-panel')!.dataset.voice!).ready &&
@@ -588,6 +602,9 @@ try {
   );
   await audio(host, 1);
   await audio(guest, 1);
+  evidence.retryDelay =
+    (await guest.evaluate(() => (window as any).__voiceSockets.at(-1).createdAt)) - closedAt;
+  assert.ok(evidence.retryDelay >= 700, 'Chat snapshots must not bypass voice backoff');
   evidence.reconnect = await status(guest);
   await guest.evaluate('window.__roomSockets.at(-1).close(4000, "synthetic room outage")');
   await guest.waitForFunction(

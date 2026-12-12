@@ -63,7 +63,10 @@ export class RoomPeers {
   private enabled = false;
   private manifests = new Map<string, FileInfo[]>();
   uploaded = 0;
-  constructor(private send: (message: ClientMessage) => boolean) {}
+  constructor(
+    private send: (message: ClientMessage) => boolean,
+    private onBlock?: (file: number, offset: number) => void,
+  ) {}
   setIceServers(servers: RTCIceServer[], enabled = true) {
     this.configs = servers;
     this.enabled = enabled;
@@ -238,12 +241,13 @@ export class RoomPeers {
       })
       .catch(() => this.dispose(peer));
   }
-  private attach(_id: string, p: Peer, channel: RTCDataChannel) {
+  private attach(id: string, p: Peer, channel: RTCDataChannel) {
     p.channel = channel;
     channel.onopen = () => this.hello(p);
     channel.onclose = () => this.resolve(p, null);
     channel.onerror = () => this.resolve(p, null);
     channel.onmessage = (e) => {
+      if (this.peers.get(id) !== p || p.channel !== channel) return;
       if (typeof e.data !== 'string' || e.data.length > 32000) {
         channel.close();
         return;
@@ -327,8 +331,12 @@ export class RoomPeers {
           this.validBlock(h.file, h.offset) &&
           typeof h.hash === 'string' &&
           /^[a-f0-9]{64}$/.test(h.hash)
-        )
-          p.have.set(keyOf(h.file, h.offset), h.hash);
+        ) {
+          const key = keyOf(h.file, h.offset);
+          if (p.have.get(key) === h.hash) continue;
+          p.have.set(key, h.hash);
+          if (this.room?.media?.peerFile) this.onBlock?.(h.file, h.offset);
+        }
     } else if (
       m.type === 'get' &&
       typeof m.id === 'string' &&

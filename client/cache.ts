@@ -61,7 +61,7 @@ export class DeviceCache {
   private sequential = new Set<string>();
   private parts: CacheParts = 1;
   private sliding = false;
-  private release?: (position: number, ended: boolean) => Promise<void>;
+  private release?: (position: number) => Promise<void>;
   private recovery = new CacheRecovery();
   private latest?: NativeCache;
   servingOriginal = false;
@@ -80,6 +80,9 @@ export class DeviceCache {
   }
   get waitingForPeer() {
     return this.recovery.waitingForPeer;
+  }
+  onPeerBlock(file: number, offset: number) {
+    if (this.controller && !this.controller.signal.aborted) this.recovery.resumePeer(file, offset);
   }
   resume() {
     return this.recovery.resume();
@@ -400,6 +403,8 @@ export class DeviceCache {
                   : this.peers.hasOpenChannel()
                     ? '已连接到成员，但还没有收到所需的分块。请让提供者保持页面和原片可用。'
                     : '还未建立直连。如果重试后仍无法连接，当前网络可能不支持成员直连。',
+                file,
+                block.offset,
               );
             return data;
           });
@@ -723,7 +728,7 @@ export class DeviceCache {
     }
     if (this.sliding) {
       let busy = false;
-      this.release = async (position, ended) => {
+      this.release = async (position) => {
         if (busy || signal.aborted || !Number.isFinite(position)) return;
         busy = true;
         try {
@@ -736,8 +741,7 @@ export class DeviceCache {
             const next = released + 1;
             if (fingerprints.length < Math.min(this.parts, next + 1)) break;
             const lower = Math.max(...layouts.map((layout) => layout.lower[next]!));
-            if (!ended && (next >= this.parts || position < lower + 1 || lower >= available().end))
-              break;
+            if (next >= this.parts || position < lower + 1 || lower >= available().end) break;
             for (let i = 0; i < files.length; i++) {
               const offsets = partOffsets(files[i]!.size, next, this.parts).filter(
                 (offset) => !bootstrap[i]!.includes(offset) && !removed[i]!.has(offset),
@@ -889,8 +893,8 @@ export class DeviceCache {
     if (isNative && previous) await nativeCall('cacheClear', { jobId: previous });
     if (name && 'caches' in window) await caches.delete(name);
   }
-  advance(position: number, ended = false) {
-    void this.release?.(position, ended);
+  advance(position: number) {
+    void this.release?.(position);
   }
   async sweep() {
     if (!isNative) await BrowserDiskCache.sweep();

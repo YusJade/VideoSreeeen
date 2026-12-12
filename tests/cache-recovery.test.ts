@@ -1,6 +1,49 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CacheRecovery, CacheTransferError, cacheWait } from '../client/cache-recovery';
+import {
+  CacheRecovery,
+  CacheTransferError,
+  PeerFileTransferError,
+  cacheWait,
+} from '../client/cache-recovery';
+
+test('only the missing peer block wakes the transfer and storage permission stays suspended', async () => {
+  const recovery = new CacheRecovery(),
+    controller = new AbortController();
+  let available = false;
+  const disk = recovery.run(
+    async () => {
+      throw new DOMException('denied', 'NotAllowedError');
+    },
+    controller.signal,
+    () => {},
+    () => assert.fail('disk permission retry'),
+  );
+  const cancelled = assert.rejects(disk, { name: 'AbortError' });
+  let paused!: () => void;
+  const suspended = new Promise<void>((resolve) => {
+    paused = resolve;
+  });
+  const result = recovery.run(
+    async () => {
+      if (!available) throw new PeerFileTransferError('missing', 0, 262144);
+      return 'verified';
+    },
+    controller.signal,
+    paused,
+    () => {},
+  );
+  await suspended;
+  assert.equal(recovery.resumePeer(0, 0), false);
+  assert.equal(recovery.resumePeer(1, 262144), false);
+  available = true;
+  assert.equal(recovery.resumePeer(0, 262144), true);
+  assert.equal(await result, 'verified');
+  assert.equal(recovery.waitingForPeer, false);
+  assert.ok(recovery.waiting);
+  controller.abort();
+  await cancelled;
+});
 
 test('transfer retries keep verified state, then wait for explicit continuation without restarting', async () => {
   const state = new Map([[0, 'verified']]);
